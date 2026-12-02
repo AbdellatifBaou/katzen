@@ -1,4 +1,4 @@
-import { Expense, UserBalance, DebtSettlement, SettlementConfirmation, OpenSettlementSummary } from '@/types';
+import { Expense, UserBalance, DebtSettlement, SettlementConfirmation, OpenSettlementSummary, GroupedPastSettlement } from '@/types';
 import { supabase, isSupabaseConfigured } from './supabase';
 import { EXPENSE_USERS } from './constants';
 import { format, parseISO } from 'date-fns';
@@ -368,4 +368,29 @@ export function getAllOpenSettlements(
   }
 
   return allOpen;
+}
+
+// Group open past-month settlements by counterparty person so multiple unpaid months are summed cleanly
+export function groupOpenSettlementsByPerson(
+  items: OpenSettlementSummary[],
+  keyField: 'from' | 'to'
+): GroupedPastSettlement[] {
+  const map = new Map<string, GroupedPastSettlement>();
+
+  for (const item of items) {
+    const person = item[keyField];
+    const existing = map.get(person);
+    if (existing) {
+      existing.totalAmount = Number((existing.totalAmount + item.amount).toFixed(2));
+      existing.items.push(item);
+    } else {
+      map.set(person, {
+        person,
+        totalAmount: Number(item.amount.toFixed(2)),
+        items: [item],
+      });
+    }
+  }
+
+  return Array.from(map.values());
 }

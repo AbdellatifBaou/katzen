@@ -31,6 +31,12 @@ export interface OpenSettlementSummary extends DebtSettlement {
   isCurrentMonth: boolean;
 }
 
+export interface GroupedPastSettlement {
+  person: string;
+  totalAmount: number;
+  items: OpenSettlementSummary[];
+}
+
 export interface SettlementConfirmation {
   id: string;
   created_at: string;

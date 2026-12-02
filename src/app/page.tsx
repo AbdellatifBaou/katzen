@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
-import { FeedingLog, FeedingType, Expense, SettlementConfirmation, NoticeMessage } from '@/types';
+import { FeedingLog, FeedingType, Expense, SettlementConfirmation, NoticeMessage, GroupedPastSettlement } from '@/types';
 import { USERS, EXPENSE_USERS, CAT_NAMES, USER_PINS } from '@/lib/constants';
 import { fetchFeedings, addFeeding, removeFeeding, updateFeedingTime } from '@/lib/feedingStore';
 import { fetchLatestNotice, postNotice, deleteNotice } from '@/lib/noticeStore';
@@ -14,6 +14,7 @@ import {
   removeSettlementConfirmation,
   calculateSettlements,
   getAllOpenSettlements,
+  groupOpenSettlementsByPerson,
 } from '@/lib/expenseStore';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { format, isToday, isYesterday, parseISO, differenceInDays, addMonths, subMonths } from 'date-fns';
@@ -492,6 +493,65 @@ export default function SimpleCatFeeder() {
     }
   };
 
+  const formatMonthBreakdown = (group: GroupedPastSettlement) => {
+    if (group.items.length === 1) {
+      return group.items[0].monthLabel;
+    }
+    return group.items
+      .map((item) => {
+        let shortMonth = item.monthLabel;
+        try {
+          shortMonth = format(parseISO(`${item.month}-01T00:00:00`), 'MMMM', { locale: de });
+        } catch {
+          shortMonth = item.monthLabel;
+        }
+        return `${shortMonth} (${item.amount.toFixed(2)} €)`;
+      })
+      .join(' + ');
+  };
+
+  const handleConfirmGroupedPayments = async (group: GroupedPastSettlement) => {
+    if (!currentUser) return;
+    if (group.items.length === 1) {
+      const single = group.items[0];
+      await handleConfirmPayment(single.from, single.to, single.amount, single.month);
+      return;
+    }
+
+    const recipient = group.items[0]?.to;
+    if (currentUser !== recipient) {
+      alert(`Nur ${recipient} (Empfänger) darf bestätigen, dass das Geld angekommen ist.`);
+      return;
+    }
+
+    const breakdown = formatMonthBreakdown(group);
+    if (
+      confirm(
+        `Bestätigen, dass du (${recipient}) insgesamt ${group.totalAmount.toFixed(2)} € von ${group.person} erhalten hast?\n(${breakdown})`
+      )
+    ) {
+      const createdConfs: SettlementConfirmation[] = [];
+      for (const item of group.items) {
+        const conf = await confirmSettlementPayment({
+          month: item.month,
+          from_user: item.from,
+          to_user: item.to,
+          amount: item.amount,
+        });
+        createdConfs.push(conf);
+      }
+      setSettlements((prev) => {
+        const createdIds = new Set(createdConfs.map((c) => c.id));
+        return [...createdConfs, ...prev.filter((s) => !createdIds.has(s.id))];
+      });
+      confetti({
+        particleCount: 40,
+        spread: 60,
+        origin: { y: 0.7 },
+      });
+    }
+  };
+
   const handleUndoPayment = async (confItem: SettlementConfirmation) => {
     if (!currentUser) return;
     if (currentUser !== confItem.to_user) {
@@ -524,24 +584,32 @@ export default function SimpleCatFeeder() {
     return allOpenSettlements.filter((s) => s.isPastMonth);
   }, [allOpenSettlements]);
 
-  // What currentUser personally owes from past months
+  // What currentUser personally owes from past months (raw + summed per person)
   const myPastDebts = useMemo(() => {
     if (!currentUser) return [];
     return pastMonthsOpen.filter((s) => s.from === currentUser);
   }, [pastMonthsOpen, currentUser]);
 
-  const myTotalPastDebt = useMemo(() => {
-    return myPastDebts.reduce((sum, s) => sum + s.amount, 0);
+  const myGroupedPastDebts = useMemo(() => {
+    return groupOpenSettlementsByPerson(myPastDebts, 'to');
   }, [myPastDebts]);
 
-  // What currentUser personally is owed from past months
+  const myTotalPastDebt = useMemo(() => {
+    return Number(myPastDebts.reduce((sum, s) => sum + s.amount, 0).toFixed(2));
+  }, [myPastDebts]);
+
+  // What currentUser personally is owed from past months (raw + summed per person)
   const myPastCredits = useMemo(() => {
     if (!currentUser) return [];
     return pastMonthsOpen.filter((s) => s.to === currentUser);
   }, [pastMonthsOpen, currentUser]);
 
+  const myGroupedPastCredits = useMemo(() => {
+    return groupOpenSettlementsByPerson(myPastCredits, 'from');
+  }, [myPastCredits]);
+
   const myTotalPastCredit = useMemo(() => {
-    return myPastCredits.reduce((sum, s) => sum + s.amount, 0);
+    return Number(myPastCredits.reduce((sum, s) => sum + s.amount, 0).toFixed(2));
   }, [myPastCredits]);
 
   // Filter expenses by selected month
@@ -733,13 +801,13 @@ export default function SimpleCatFeeder() {
           >
             <span>💰</span>
             <span>Kasse</span>
-            {myPastDebts.length > 0 ? (
+            {myGroupedPastDebts.length > 0 ? (
               <span className="ml-0.5 px-1.5 py-0.2 rounded-full text-[10px] font-black bg-rose-500 text-white shadow-xs animate-pulse">
-                {myPastDebts.length}
+                {myGroupedPastDebts.length}
               </span>
-            ) : myPastCredits.length > 0 ? (
+            ) : myGroupedPastCredits.length > 0 ? (
               <span className="ml-0.5 px-1.5 py-0.2 rounded-full text-[10px] font-black bg-emerald-500 text-white shadow-xs">
-                {myPastCredits.length}
+                {myGroupedPastCredits.length}
               </span>
             ) : null}
           </button>
@@ -1082,8 +1150,8 @@ export default function SimpleCatFeeder() {
         {/* ================= TAB 2: KATZEN-KASSE & AUSGABEN ================= */}
         {activeTab === 'expenses' && (
           <div className="space-y-4 animate-fadeIn">
-            {/* NOTIFICATION: NUR OFFENE ZAHLUNGEN AUS VORMONATEN FÜR MICH */}
-            {(myPastDebts.length > 0 || myPastCredits.length > 0) && (
+            {/* NOTIFICATION: NUR OFFENE ZAHLUNGEN AUS VORMONATEN FÜR MICH (SUMMIERT PRO PERSON) */}
+            {(myGroupedPastDebts.length > 0 || myGroupedPastCredits.length > 0) && (
               <div className="bg-gradient-to-br from-amber-50 to-orange-50 dark:from-amber-950/40 dark:to-orange-950/30 rounded-3xl p-4 border border-amber-300 dark:border-amber-800/70 shadow-sm space-y-3 animate-fadeIn">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2.5">
@@ -1095,19 +1163,19 @@ export default function SimpleCatFeeder() {
                         Zahlungserinnerung (Vormonate)
                       </h3>
                       <p className="text-[11px] text-amber-800 dark:text-amber-300 font-medium">
-                        {myPastDebts.length > 0
-                          ? `Du hast noch ${myPastDebts.length} offene ${myPastDebts.length === 1 ? 'Zahlung' : 'Zahlungen'}`
-                          : `Du erhältst noch Geld von ${myPastCredits.length} ${myPastCredits.length === 1 ? 'Person' : 'Personen'}`}
+                        {myGroupedPastDebts.length > 0
+                          ? `Du hast noch ${myGroupedPastDebts.length} offene ${myGroupedPastDebts.length === 1 ? 'Zahlung' : 'Zahlungen'}`
+                          : `Du erhältst noch Geld von ${myGroupedPastCredits.length} ${myGroupedPastCredits.length === 1 ? 'Person' : 'Personen'}`}
                       </p>
                     </div>
                   </div>
                   <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-amber-200/90 dark:bg-amber-900 text-amber-950 dark:text-amber-100">
-                    {myPastDebts.length + myPastCredits.length} offen
+                    {myGroupedPastDebts.length + myGroupedPastCredits.length} offen
                   </span>
                 </div>
 
                 {/* WAS ICH NOCH AUS VORMONATEN ZAHLEN MUSS */}
-                {myPastDebts.length > 0 && (
+                {myGroupedPastDebts.length > 0 && (
                   <div className="bg-white/90 dark:bg-slate-900/90 border border-rose-300 dark:border-rose-900/70 rounded-2xl p-3 space-y-2 shadow-xs">
                     <div className="flex items-center justify-between text-xs font-extrabold text-rose-700 dark:text-rose-300">
                       <span className="flex items-center gap-1.5">
@@ -1120,26 +1188,26 @@ export default function SimpleCatFeeder() {
                     </div>
 
                     <div className="space-y-1.5">
-                      {myPastDebts.map((s) => (
+                      {myGroupedPastDebts.map((group) => (
                         <div
-                          key={s.id}
-                          className="flex items-center justify-between p-2 rounded-xl bg-rose-50/60 dark:bg-rose-950/30 text-xs"
+                          key={`debt_${group.person}`}
+                          className="flex items-center justify-between p-2 rounded-xl bg-rose-50/60 dark:bg-rose-950/30 text-xs gap-2"
                         >
                           <div>
                             <span className="font-bold text-slate-800 dark:text-slate-100">
-                              {s.amount.toFixed(2)} € an{' '}
+                              {group.totalAmount.toFixed(2)} € an{' '}
                               <span className="text-rose-600 dark:text-rose-400 font-black">
-                                {s.to}
+                                {group.person}
                               </span>
                             </span>
                             <span className="text-[10px] text-slate-500 dark:text-slate-400 block">
-                              {s.monthLabel}
+                              {formatMonthBreakdown(group)}
                             </span>
                           </div>
 
                           <button
-                            onClick={() => handleJumpToMonth(s.month)}
-                            className="px-2.5 py-1 rounded-lg bg-rose-100 dark:bg-rose-900/60 hover:bg-rose-200 text-rose-800 dark:text-rose-200 font-bold text-[11px] flex items-center gap-1 active:scale-95 transition-all"
+                            onClick={() => handleJumpToMonth(group.items[0].month)}
+                            className="px-2.5 py-1 rounded-lg bg-rose-100 dark:bg-rose-900/60 hover:bg-rose-200 text-rose-800 dark:text-rose-200 font-bold text-[11px] flex items-center gap-1 shrink-0 active:scale-95 transition-all"
                           >
                             <span>Zum Monat</span>
                             <ChevronRight className="w-3 h-3" />
@@ -1151,7 +1219,7 @@ export default function SimpleCatFeeder() {
                 )}
 
                 {/* WAS ICH NOCH AUS VORMONATEN BEKOMME */}
-                {myPastCredits.length > 0 && (
+                {myGroupedPastCredits.length > 0 && (
                   <div className="bg-white/90 dark:bg-slate-900/90 border border-emerald-300 dark:border-emerald-900/70 rounded-2xl p-3 space-y-2 shadow-xs">
                     <div className="flex items-center justify-between text-xs font-extrabold text-emerald-700 dark:text-emerald-300">
                       <span className="flex items-center gap-1.5">
@@ -1164,26 +1232,26 @@ export default function SimpleCatFeeder() {
                     </div>
 
                     <div className="space-y-1.5">
-                      {myPastCredits.map((s) => (
+                      {myGroupedPastCredits.map((group) => (
                         <div
-                          key={s.id}
+                          key={`credit_${group.person}`}
                           className="flex items-center justify-between p-2 rounded-xl bg-emerald-50/60 dark:bg-emerald-950/30 text-xs gap-2"
                         >
                           <div>
                             <span className="font-bold text-slate-800 dark:text-slate-100">
-                              {s.amount.toFixed(2)} € von{' '}
+                              {group.totalAmount.toFixed(2)} € von{' '}
                               <span className="text-emerald-600 dark:text-emerald-400 font-black">
-                                {s.from}
+                                {group.person}
                               </span>
                             </span>
                             <span className="text-[10px] text-slate-500 dark:text-slate-400 block">
-                              {s.monthLabel}
+                              {formatMonthBreakdown(group)}
                             </span>
                           </div>
 
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex items-center gap-1.5 shrink-0">
                             <button
-                              onClick={() => handleConfirmPayment(s.from, s.to, s.amount, s.month)}
+                              onClick={() => handleConfirmGroupedPayments(group)}
                               className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] flex items-center gap-1 shadow-xs active:scale-95 transition-all"
                               title="Als erhalten bestätigen"
                             >
@@ -1191,7 +1259,7 @@ export default function SimpleCatFeeder() {
                               <span>Erhalten</span>
                             </button>
                             <button
-                              onClick={() => handleJumpToMonth(s.month)}
+                              onClick={() => handleJumpToMonth(group.items[0].month)}
                               className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
                               title="Zu diesem Monat springen"
                             >
