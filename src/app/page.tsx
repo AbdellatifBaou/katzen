@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
-import { FeedingLog, FeedingType, Expense, SettlementConfirmation, NoticeMessage, GroupedPastSettlement } from '@/types';
+import { FeedingLog, FeedingType, Expense, SettlementConfirmation, NoticeMessage, GroupedPastSettlement, DirectCredit } from '@/types';
 import { USERS, EXPENSE_USERS, CAT_NAMES, USER_PINS } from '@/lib/constants';
 import { fetchFeedings, addFeeding, removeFeeding, updateFeedingTime } from '@/lib/feedingStore';
 import { fetchLatestNotice, postNotice, deleteNotice } from '@/lib/noticeStore';
@@ -12,8 +12,9 @@ import {
   fetchSettlementConfirmations,
   confirmSettlementPayment,
   removeSettlementConfirmation,
-  calculateSettlements,
-  getAllOpenSettlements,
+  addDirectCredit,
+  calculateAllLedger,
+  getEmptyMonthlySettlement,
   groupOpenSettlementsByPerson,
 } from '@/lib/expenseStore';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
@@ -44,6 +45,7 @@ import {
   AlertTriangle,
   Edit3,
   Clock,
+  Wallet,
 } from 'lucide-react';
 
 export default function SimpleCatFeeder() {
@@ -79,6 +81,13 @@ export default function SimpleCatFeeder() {
   const [expenseDesc, setExpenseDesc] = useState('');
   const [expensePayer, setExpensePayer] = useState<string>('Latif');
   const [expenseSubmitting, setExpenseSubmitting] = useState(false);
+
+  // Direct credit / advance modal state
+  const [isCreditModalOpen, setIsCreditModalOpen] = useState(false);
+  const [creditFromUser, setCreditFromUser] = useState<string>('Wiame');
+  const [creditAmount, setCreditAmount] = useState('');
+  const [creditNote, setCreditNote] = useState('');
+  const [creditSubmitting, setCreditSubmitting] = useState(false);
 
   // Load saved user & sound settings on mount
   useEffect(() => {
@@ -574,10 +583,81 @@ export default function SimpleCatFeeder() {
     }
   };
 
-  // Open settlements across ALL months (past months + current)
-  const allOpenSettlements = useMemo(() => {
-    return getAllOpenSettlements(expenses, settlements);
+  // Add & delete direct credit / advance payment
+  const handleOpenCreditModal = () => {
+    if (!currentUser) return;
+    const otherUsers = EXPENSE_USERS.filter((u) => u !== currentUser);
+    if (otherUsers.length > 0 && !otherUsers.includes(creditFromUser)) {
+      setCreditFromUser(otherUsers[0]);
+    }
+    setCreditAmount('');
+    setCreditNote('');
+    setIsCreditModalOpen(true);
+  };
+
+  const handleAddCreditSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentUser || creditSubmitting) return;
+    if (!creditFromUser || creditFromUser === currentUser) {
+      alert('Bitte eine andere Person auswählen.');
+      return;
+    }
+
+    const amountNum = parseFloat(creditAmount.replace(',', '.'));
+    if (isNaN(amountNum) || amountNum <= 0) {
+      alert('Bitte gültigen Betrag eingeben');
+      return;
+    }
+
+    try {
+      setCreditSubmitting(true);
+      const saved = await addDirectCredit({
+        from_user: creditFromUser,
+        to_user: currentUser,
+        amount: amountNum,
+        note: creditNote,
+      });
+
+      setSettlements((prev) => [saved, ...prev.filter((s) => s.id !== saved.id)]);
+      setCreditAmount('');
+      setCreditNote('');
+      setIsCreditModalOpen(false);
+
+      confetti({
+        particleCount: 35,
+        spread: 50,
+        origin: { y: 0.7 },
+      });
+    } finally {
+      setCreditSubmitting(false);
+    }
+  };
+
+  const handleDeleteCredit = async (credit: DirectCredit) => {
+    if (!currentUser) return;
+    if (currentUser !== credit.to_user) {
+      alert(`Nur ${credit.to_user} (Empfänger) darf dieses Guthaben löschen.`);
+      return;
+    }
+
+    const msg =
+      credit.usedAmount > 0.01
+        ? `Guthaben von ${credit.from_user} (${credit.amount.toFixed(2)} €) löschen? Bereits verrechnete Monate (${credit.usedAmount.toFixed(2)} €) werden dann wieder als offen berechnet.`
+        : `Guthaben von ${credit.from_user} (${credit.amount.toFixed(2)} €) löschen?`;
+
+    if (confirm(msg)) {
+      await removeSettlementConfirmation(credit.id);
+      setSettlements((prev) => prev.filter((s) => s.id !== credit.id));
+    }
+  };
+
+  // Unified ledger across ALL months (includes rolling credits/advances)
+  const ledger = useMemo(() => {
+    return calculateAllLedger(expenses, settlements);
   }, [expenses, settlements]);
+
+  const allOpenSettlements = ledger.openSettlements;
+  const directCredits = ledger.credits;
 
   // ONLY past months open settlements (user requested: "es muss nur zeigen von letzten Monate")
   const pastMonthsOpen = useMemo(() => {
@@ -625,11 +705,7 @@ export default function SimpleCatFeeder() {
     }
   });
 
-  const settlementData = calculateSettlements(
-    selectedMonthExpenses,
-    currentMonthKey,
-    settlements
-  );
+  const settlementData = ledger.monthsMap.get(currentMonthKey) || getEmptyMonthlySettlement();
 
   const getTypeLabel = (type: FeedingType) => {
     if (type === 'nass') return 'Nassfutter';
@@ -1312,19 +1388,112 @@ export default function SimpleCatFeeder() {
                 </div>
               </div>
 
-              {/* Add Expense Button */}
+              {/* Add Expense & Direct Credit Buttons */}
               {EXPENSE_USERS.includes(currentUser) && (
-                <button
-                  onClick={() => {
-                    setExpensePayer(currentUser);
-                    setIsExpenseModalOpen(true);
-                  }}
-                  className="w-full mt-4 py-3 bg-white text-emerald-800 rounded-2xl font-bold text-xs flex items-center justify-center gap-1.5 shadow-sm active:scale-[0.98] transition-all hover:bg-emerald-50"
-                >
-                  <Plus className="w-4 h-4" /> + Ausgabe eintragen
-                </button>
+                <div className="mt-4 grid grid-cols-2 gap-2">
+                  <button
+                    onClick={() => {
+                      setExpensePayer(currentUser);
+                      setIsExpenseModalOpen(true);
+                    }}
+                    className="py-3 px-3 bg-white text-emerald-800 rounded-2xl font-bold text-xs flex items-center justify-center gap-1.5 shadow-sm active:scale-[0.98] transition-all hover:bg-emerald-50"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>Ausgabe</span>
+                  </button>
+                  <button
+                    onClick={handleOpenCreditModal}
+                    className="py-3 px-3 bg-white/15 hover:bg-white/25 text-white border border-white/25 rounded-2xl font-bold text-xs flex items-center justify-center gap-1.5 active:scale-[0.98] transition-all"
+                  >
+                    <Wallet className="w-4 h-4" />
+                    <span>Geld erhalten</span>
+                  </button>
+                </div>
               )}
             </div>
+
+            {/* GUTHABEN & VORAUSZAHLUNGEN */}
+            {directCredits.length > 0 && (
+              <div className="bg-white dark:bg-slate-900 rounded-3xl p-4 border border-sky-200 dark:border-sky-900/70 shadow-sm space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-sky-700 dark:text-sky-400 flex items-center gap-1.5">
+                    <Wallet className="w-3.5 h-3.5" />
+                    <span>Guthaben & Vorschüsse</span>
+                  </h3>
+                  <span className="text-[11px] text-slate-400 font-medium">
+                    wird automatisch verrechnet
+                  </span>
+                </div>
+
+                <div className="space-y-2">
+                  {directCredits.map((c) => {
+                    const isUsedUp = c.remainingAmount <= 0.01;
+                    const canDelete = currentUser === c.to_user;
+                    const isMyCreditGiven = currentUser === c.from_user;
+                    const isMyCreditHeld = currentUser === c.to_user;
+
+                    return (
+                      <div
+                        key={c.id}
+                        className={`p-3 rounded-2xl border flex items-center justify-between gap-2 text-xs ${
+                          isUsedUp
+                            ? 'bg-slate-50 dark:bg-slate-800/40 border-slate-200/70 dark:border-slate-800 opacity-65'
+                            : 'bg-sky-50/70 dark:bg-sky-950/30 border-sky-200 dark:border-sky-800/70'
+                        }`}
+                      >
+                        <div className="space-y-0.5">
+                          <div className="flex items-center gap-1.5 font-bold flex-wrap">
+                            <span className={isMyCreditGiven ? 'text-sky-700 dark:text-sky-300 font-black underline' : 'text-slate-800 dark:text-slate-200'}>
+                              {c.from_user} {isMyCreditGiven ? '(Du)' : ''}
+                            </span>
+                            <ArrowRight className="w-3 h-3 text-slate-400" />
+                            <span className={isMyCreditHeld ? 'text-emerald-700 dark:text-emerald-300 font-black underline' : 'text-slate-800 dark:text-slate-200'}>
+                              {c.to_user} {isMyCreditHeld ? '(Du)' : ''}
+                            </span>
+                            {c.note && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-white/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-semibold border border-slate-200/70 dark:border-slate-700">
+                                {c.note}
+                              </span>
+                            )}
+                          </div>
+
+                          {isUsedUp ? (
+                            <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                              ✓ Aufgebraucht ({c.amount.toFixed(2)} € komplett verrechnet)
+                            </p>
+                          ) : (
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-sm font-black text-sky-700 dark:text-sky-300">
+                                {c.remainingAmount.toFixed(2)} € übrig
+                              </span>
+                              <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                                {c.usedAmount > 0.01
+                                  ? `(von ${c.amount.toFixed(2)} € · ${c.usedAmount.toFixed(2)} € verrechnet)`
+                                  : `(von ${c.amount.toFixed(2)} €)`}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+
+                        {canDelete ? (
+                          <button
+                            onClick={() => handleDeleteCredit(c)}
+                            className="p-2 text-slate-400 hover:text-rose-500 active:scale-90 transition-all shrink-0"
+                            title="Guthaben löschen"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        ) : (
+                          <div className="p-2 opacity-25 shrink-0">
+                            <Lock className="w-3.5 h-3.5 text-slate-400" />
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {/* WHO OWES WHOM */}
             <div className="bg-white dark:bg-slate-900 rounded-3xl p-5 border border-slate-200 dark:border-slate-800 shadow-sm space-y-3">
@@ -1371,6 +1540,11 @@ export default function SimpleCatFeeder() {
                           <span className="text-sm font-black text-slate-900 dark:text-white">
                             {s.amount.toFixed(2)} €
                           </span>
+                          {s.creditUsed !== undefined && s.creditUsed > 0.01 && s.originalAmount !== undefined && (
+                            <span className="text-[10px] text-sky-700 dark:text-sky-400 font-semibold block">
+                              {s.originalAmount.toFixed(2)} € − {s.creditUsed.toFixed(2)} € Guthaben
+                            </span>
+                          )}
                         </div>
 
                         {/* Pay Button ONLY for recipient */}
@@ -1403,18 +1577,36 @@ export default function SimpleCatFeeder() {
                   </p>
                   <div className="space-y-1.5">
                     {settlementData.paidSettlements.map((s) => {
-                      const canUndo = currentUser === s.to;
+                      const canUndo = !s.isCoveredByCredit && currentUser === s.to;
 
                       return (
                         <div
                           key={s.id}
-                          className="px-3 py-2 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/60 dark:border-emerald-800/60 flex items-center justify-between text-xs"
+                          className={`px-3 py-2 rounded-xl border flex items-center justify-between text-xs ${
+                            s.isCoveredByCredit
+                              ? 'bg-sky-50/70 dark:bg-sky-950/30 border-sky-200/70 dark:border-sky-800/60'
+                              : 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200/60 dark:border-emerald-800/60'
+                          }`}
                         >
-                          <span className="text-emerald-600 dark:text-emerald-400 font-bold">
-                            ✓ {s.from} ➜ {s.to}: {s.amount.toFixed(2)} €
+                          <span
+                            className={`font-bold ${
+                              s.isCoveredByCredit
+                                ? 'text-sky-700 dark:text-sky-300'
+                                : 'text-emerald-600 dark:text-emerald-400'
+                            }`}
+                          >
+                            {s.isCoveredByCredit ? (
+                              <>✓ {s.from} ➜ {s.to}: {(s.creditUsed ?? s.originalAmount ?? 0).toFixed(2)} € (vom Guthaben)</>
+                            ) : s.creditUsed && s.creditUsed > 0.01 ? (
+                              <>✓ {s.from} ➜ {s.to}: {s.amount.toFixed(2)} € (+ {s.creditUsed.toFixed(2)} € Guthaben)</>
+                            ) : (
+                              <>✓ {s.from} ➜ {s.to}: {s.amount.toFixed(2)} €</>
+                            )}
                           </span>
 
-                          {canUndo ? (
+                          {s.isCoveredByCredit ? (
+                            <Wallet className="w-3.5 h-3.5 text-sky-500 opacity-70" />
+                          ) : canUndo ? (
                             <button
                               onClick={() => {
                                 const found = settlements.find(
@@ -1734,6 +1926,95 @@ export default function SimpleCatFeeder() {
                   <span>{isSavingFeedingTime ? 'Wird gespeichert...' : 'Uhrzeit speichern'}</span>
                 </button>
               </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ================= MODAL: GUTHABEN / GELD ERHALTEN ================= */}
+      {isCreditModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 animate-fadeIn">
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-t-3xl sm:rounded-3xl p-6 space-y-4 shadow-2xl border-t sm:border border-slate-200 dark:border-slate-800">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-sky-100 dark:bg-sky-950 text-sky-600 dark:text-sky-400 flex items-center justify-center">
+                  <Wallet className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-black text-slate-900 dark:text-white">
+                    Geld erhalten / Guthaben
+                  </h3>
+                  <p className="text-[11px] text-slate-400">
+                    Wird automatisch mit den Monatskosten verrechnet
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => setIsCreditModalOpen(false)}
+                className="w-8 h-8 rounded-full bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-slate-500"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleAddCreditSubmit} className="space-y-3.5">
+              <div>
+                <label className="text-xs font-bold text-slate-600 dark:text-slate-300 block mb-1.5">
+                  Von wem hast du ({currentUser}) Geld bekommen?
+                </label>
+                <div className="grid grid-cols-3 gap-2">
+                  {EXPENSE_USERS.filter((u) => u !== currentUser).map((u) => (
+                    <button
+                      key={u}
+                      type="button"
+                      onClick={() => setCreditFromUser(u)}
+                      className={`py-2.5 px-2 rounded-xl text-xs font-bold border transition-all ${
+                        creditFromUser === u
+                          ? 'bg-sky-600 text-white border-sky-600 shadow-sm'
+                          : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+                      }`}
+                    >
+                      {u}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="text-xs font-bold text-slate-600 dark:text-slate-300 block mb-1">
+                  Betrag (€)
+                </label>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  placeholder="40.00"
+                  required
+                  value={creditAmount}
+                  onChange={(e) => setCreditAmount(e.target.value)}
+                  className="w-full text-lg font-black px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+                />
+              </div>
+
+              <div>
+                <label className="text-xs font-bold text-slate-600 dark:text-slate-300 block mb-1">
+                  Notiz (optional)
+                </label>
+                <input
+                  type="text"
+                  placeholder="z. B. Vorschuss, geliehen..."
+                  value={creditNote}
+                  onChange={(e) => setCreditNote(e.target.value)}
+                  className="w-full text-xs font-medium px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={creditSubmitting}
+                className="w-full py-3.5 bg-sky-600 hover:bg-sky-700 text-white font-bold text-sm rounded-xl shadow-md active:scale-[0.98] transition-all disabled:opacity-50"
+              >
+                {creditSubmitting ? 'Speichern...' : 'Guthaben speichern'}
+              </button>
             </form>
           </div>
         </div>

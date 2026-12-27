@@ -21,8 +21,22 @@ export interface DebtSettlement {
   from: string;
   to: string;
   amount: number;
+  originalAmount?: number;
+  creditUsed?: number;
+  isCoveredByCredit?: boolean;
   isPaid?: boolean;
   paid_at?: string;
+}
+
+export interface DirectCredit {
+  id: string;
+  created_at: string;
+  from_user: string;
+  to_user: string;
+  amount: number;
+  note: string;
+  usedAmount: number;
+  remainingAmount: number;
 }
 
 export interface OpenSettlementSummary extends DebtSettlement {
